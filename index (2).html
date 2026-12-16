@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SoundLink - text over sound</title>
+<style>
+:root{--bg:#fafafa;--fg:#1c1c1e;--card:#fff;--line:#ddd;--acc:#2f6fed;--ok:#1a7f37;--bad:#c0392b}
+@media (prefers-color-scheme:dark){:root{--bg:#141416;--fg:#f0f0f2;--card:#1e1e22;--line:#333;--acc:#6ea0ff;--ok:#4cc26b;--bad:#ff7b6b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.5}
+main{max-width:640px;margin:0 auto;padding:20px 16px 48px}
+h1{margin:0 0 4px;font-size:1.8rem}
+.sub{margin:0 0 20px;opacity:.75}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+h2{margin:0 0 10px;font-size:1.1rem}
+textarea{width:100%;font:inherit;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);resize:vertical}
+button{font:inherit;padding:10px 16px;border-radius:8px;border:0;background:var(--acc);color:#fff;cursor:pointer;margin:8px 8px 0 0}
+button.alt{background:transparent;color:var(--acc);border:1px solid var(--acc)}
+canvas{width:100%;height:90px;display:block;margin-top:12px;border-radius:8px;background:var(--bg);border:1px solid var(--line)}
+.stat{min-height:1.4em;margin:8px 0 0;opacity:.8;font-size:.95rem}
+.msg{padding:8px 10px;border-radius:8px;margin-top:8px;border:1px solid var(--line);word-break:break-word}
+.ok{border-color:var(--ok)}.bad{border-color:var(--bad)}
+details{opacity:.9}
+summary{cursor:pointer;font-weight:600}
+code{background:var(--bg);padding:1px 5px;border-radius:4px}
+</style>
+</head>
+<body>
+<main>
+<h1>SoundLink</h1>
+<p class="sub">Send text between two devices using only sound. No Wi-Fi, no Bluetooth, no internet.</p>
+
+<section>
+<h2>1. Send</h2>
+<textarea id="msg" rows="2" maxlength="60" placeholder="Type a short message (max 60 characters)">Hello from sound!</textarea>
+<button id="send">Play message</button>
+<p class="stat" id="sendStat"></p>
+</section>
+
+<section>
+<h2>2. Receive</h2>
+<button id="listen">Start listening</button>
+<button id="test" class="alt">Self-test (no mic)</button>
+<canvas id="spec" width="600" height="90"></canvas>
+<p class="stat" id="status">Press "Start listening" on the receiving device.</p>
+<div id="out"></div>
+</section>
+
+<details>
+<summary>How it works</summary>
+<p>Your message becomes bits (0 and 1). Each bit is played as a short tone: <code>1500 Hz</code> for 0 and <code>2500 Hz</code> for 1. This is called <b>FSK</b> (frequency shift keying). A <code>2000 Hz</code> start beep tells the receiver when the message begins.</p>
+<p>The receiver records the microphone and uses the <b>Goertzel algorithm</b> (a fast way to run an FFT at one frequency) to check which tone is louder in each time slot. A length byte and a checksum byte catch mistakes.</p>
+<p>Tips: quiet room, volume about 70%, devices 10-30 cm apart.</p>
+</details>
+</main>
+
+<script>
+const F0 = 1500, F1 = 2500, FS = 2000;   // tone frequencies (Hz)
+const T = 0.06;                           // seconds per bit
+const PRE = 0.4;                          // start-beep length (s)
+const $ = id => document.getElementById(id);
+
+// ---------- helpers ----------
+function goertzel(x, s, n, f, sr) {
+  const k = 2 * Math.cos(2 * Math.PI * f / sr);
+  let a = 0, b = 0;
+  for (let i = s; i < s + n; i++) { const c = x[i] + k * a - b; b = a; a = c; }
+  return (a * a + b * b - k * a * b) / (n * n);
+}
+function bitsToByte(bits, idx) {
+  let v = 0;
+  for (let i = 0; i < 8; i++) v = (v << 1) | bits[idx + i];
+  return v;
+}
+function textToBits(text) {
+  const bytes = new TextEncoder().encode(text).slice(0, 60);
+  let sum = 0; bytes.forEach(b => sum = (sum + b) & 255);
+  const arr = [bytes.length, ...bytes, sum];
+  const bits = [];
+  arr.forEach(v => { for (let i = 7; i >= 0; i--) bits.push((v >> i) & 1); });
+  return bits;
+}
+
+// ---------- transmitter ----------
+function makeSignal(text, sr) {
+  const bits = textToBits(text);
+  const lead = Math.floor(0.3 * sr), pre = Math.floor(PRE * sr);
+  const bl = Math.floor(T * sr), tail = Math.floor(0.3 * sr);
+  const out = new Float32Array(lead + pre + bits.length * bl + tail);
+  let ph = 0, i = lead;
+  const tone = (f, n) => {
+    for (let j = 0; j < n; j++) {
+      ph += 2 * Math.PI * f / sr;
+      let env = 1;
+      if (j < 80) env = j / 80; else if (j > n - 80) env = (n - j) / 80;
+      out[i++] = 0.6 * env * Math.sin(ph);
+    }
+  };
+  tone(FS, pre);
+  bits.forEach(b => tone(b ? F1 : F0, bl));
+  return out;
+}
+
+async function sendMessage() {
+  const text = $("msg").value.trim();
+  if (!text) { $("sendStat").textContent = "Type a message first."; return; }
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  const sig = makeSignal(text, ctx.sampleRate);
+  const buf = ctx.createBuffer(1, sig.length, ctx.sampleRate);
+  buf.copyToChannel(sig, 0);
+  const src = ctx.createBufferSource();
+  src.buffer = buf; src.connect(ctx.destination); src.start();
+  const secs = (sig.length / ctx.sampleRate).toFixed(1);
+  $("sendStat").textContent = "Playing... (" + secs + " s)";
+  src.onended = () => { $("sendStat").textContent = "Done sending."; ctx.close(); };
+}
+
+// ---------- receiver ----------
+class Decoder {
+  constructor(sr, cb) {
+    this.sr = sr; this.cb = cb;
+    this.buf = new Float32Array(Math.floor(sr * 45)); this.n = 0;
+    this.reset();
+  }
+  reset() {
+    this.state = "idle"; this.pos = this.n; this.cnt = 0; this.peak = 0;
+    this.bits = []; this.t0 = 0; this.len = -1;
+  }
+  feed(x) {
+    const m = Math.min(x.length, this.buf.length - this.n);
+    this.buf.set(x.subarray(0, m), this.n); this.n += m;
+  }
+  step() {
+    const sr = this.sr, x = this.buf;
+    const w = Math.floor(0.02 * sr), h = Math.floor(0.005 * sr);
+    // 1) find the start beep, then the moment it ends
+    if (this.state !== "data") {
+      while (this.pos + w <= this.n) {
+        const e2 = goertzel(x, this.pos, w, FS, sr);
+        const e0 = goertzel(x, this.pos, w, F0, sr);
+        const e1 = goertzel(x, this.pos, w, F1, sr);
+        if (this.state === "idle") {
+          if (e2 > 2e-6 && e2 > 4 * (e0 + e1)) this.cnt++; else this.cnt = 0;
+          if (this.cnt >= 40) { this.state = "pre"; this.peak = e2; this.cb("status", "Start signal heard, receiving..."); }
+        } else {
+          this.peak = Math.max(this.peak, e2);
+          if (e2 < 0.3 * this.peak) { this.t0 = this.pos + (w >> 1); this.state = "data"; this.pos += h; break; }
+        }
+        this.pos += h;
+      }
+    }
+    // 2) read bits one by one
+    if (this.state === "data") {
+      const bl = T * sr, cw = Math.floor(0.03 * sr);
+      while (true) {
+        const k = this.bits.length;
+        const c = Math.floor(this.t0 + (k + 0.5) * bl), s = c - (cw >> 1);
+        if (s + cw > this.n) break;
+        const e0 = goertzel(x, s, cw, F0, sr), e1 = goertzel(x, s, cw, F1, sr);
+        this.bits.push(e1 > e0 ? 1 : 0);
+        if (this.bits.length === 8) {
+          this.len = bitsToByte(this.bits, 0);
+          if (this.len < 1 || this.len > 60) {
+            this.cb("message", "Could not read the length. Try again, closer and quieter.", false);
+            this.reset(); return;
+          }
+        }
+        if (this.len >= 0 && this.bits.length === 8 * (this.len + 2)) {
+          const bytes = new Uint8Array(this.len); let sum = 0;
+          for (let j = 0; j < this.len; j++) { bytes[j] = bitsToByte(this.bits, 8 * (j + 1)); sum = (sum + bytes[j]) & 255; }
+          const ok = sum === bitsToByte(this.bits, 8 * (this.len + 1));
+          const text = new TextDecoder().decode(bytes);
+          this.cb("message", text, ok);
+          this.cb("status", "Listening for the next message...");
+          this.reset(); return;
+        }
+      }
+    }
+  }
+}
+
+function handle(type, text, ok) {
+  if (type === "status") { $("status").textContent = text; return; }
+  const d = document.createElement("div");
+  d.className = "msg " + (ok ? "ok" : "bad");
+  d.textContent = (ok ? "Received: " : "Garbled (checksum failed): ") + text;
+  $("out").prepend(d);
+}
+
+let ctx, stream, dec, timer, an, raf, listening = false;
+
+async function startListening() {
+  try {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+  } catch (e) {
+    $("status").textContent = "Microphone not available: " + e.message + " (the page must be opened over https).";
+    return;
+  }
+  const src = ctx.createMediaStreamSource(stream);
+  an = ctx.createAnalyser(); an.fftSize = 2048; src.connect(an);
+  const proc = ctx.createScriptProcessor(4096, 1, 1);
+  dec = new Decoder(ctx.sampleRate, handle);
+  proc.onaudioprocess = e => dec.feed(e.inputBuffer.getChannelData(0));
+  const mute = ctx.createGain(); mute.gain.value = 0;
+  src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+  timer = setInterval(() => dec.step(), 50);
+  listening = true;
+  $("listen").textContent = "Stop listening";
+  $("status").textContent = "Listening... play a message from the other device.";
+  draw();
+}
+function stopListening() {
+  clearInterval(timer); cancelAnimationFrame(raf);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (ctx) ctx.close();
+  listening = false;
+  $("listen").textContent = "Start listening";
+  $("status").textContent = "Stopped.";
+}
+$("listen").onclick = () => listening ? stopListening() : startListening();
+$("send").onclick = sendMessage;
+
+// Self-test: generate a signal, add noise, decode it without any speaker or mic
+$("test").onclick = () => {
+  const sr = 44100;
+  const text = $("msg").value.trim() || "Hello";
+  const sig = makeSignal(text, sr);
+  const x = new Float32Array(sig.length + sr);
+  for (let i = 0; i < x.length; i++) x[i] = (Math.random() - 0.5) * 0.04;
+  for (let i = 0; i < sig.length; i++) x[i + (sr >> 1)] += sig[i];
+  const d = new Decoder(sr, handle);
+  d.feed(x); d.step();
+};
+
+// Live spectrum (0-4 kHz)
+function draw() {
+  const c = $("spec"), g = c.getContext("2d");
+  const data = new Uint8Array(an.frequencyBinCount);
+  const binHz = ctx.sampleRate / 2 / an.frequencyBinCount;
+  const maxBin = Math.floor(4000 / binHz);
+  const acc = getComputedStyle(document.documentElement).getPropertyValue("--acc").trim() || "#2f6fed";
+  (function loop() {
+    an.getByteFrequencyData(data);
+    g.clearRect(0, 0, c.width, c.height);
+    g.fillStyle = acc;
+    const bw = c.width / maxBin;
+    for (let i = 0; i < maxBin; i++) {
+      const h = data[i] / 255 * c.height;
+      g.fillRect(i * bw, c.height - h, Math.max(bw, 1), h);
+    }
+    raf = requestAnimationFrame(loop);
+  })();
+}
+</script>
+</body>
+</html>
